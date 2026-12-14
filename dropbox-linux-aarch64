@@ -1,0 +1,302 @@
+#!/bin/bash
+# Install Dropbox's unpublished aarch64 Linux daemon for the current user.
+# Dropbox does not support ARM Linux. This downloads their client, it does not
+# build it, and it does not redistribute their proprietary daemon.
+set -euo pipefail
+
+MARKER="dropbox-linux-aarch64"
+DAEMON_URL="https://www.dropbox.com/download?plat=lnx.aarch64"
+SIGNATURE_URL="https://www.dropbox.com/download?plat=lnx.aarch64&signature=1"
+CLI_URL="https://linux.dropbox.com/packages/dropbox.py"
+UNIT_NAME="dropbox.service"
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SHARE_DIR="$SCRIPT_DIR/share"
+KEY_FILE="$SHARE_DIR/dropbox-linux-public-key.asc"
+PATCH_FILE="$SHARE_DIR/dropbox.py-aarch64.patch"
+UNIT_FILE="$SHARE_DIR/dropbox.service"
+
+HOME_DIR=${HOME:?HOME is not set}
+DIST_DIR="$HOME_DIR/.dropbox-dist"
+CLI_PATH="$HOME_DIR/.local/bin/dropbox"
+USER_UNIT_DIR="${XDG_CONFIG_HOME:-$HOME_DIR/.config}/systemd/user"
+USER_UNIT="$USER_UNIT_DIR/$UNIT_NAME"
+
+die() {
+  printf '%s: %s\n' "$MARKER" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Usage: $MARKER <command>
+
+Commands:
+  install [--force]   Download the aarch64 daemon, install the controller, start the user service
+  uninstall           Remove the service, controller, and ~/.dropbox-dist
+  status              Show whether the user service and daemon are running
+
+install refuses to continue if ~/.dropbox-dist already exists, if this user
+already has a Dropbox controller or user service it did not install, or if the
+distro dropbox package is installed. --force replaces the daemon tree, the
+controller, and the user service. It does not unlink the account and it does
+not delete ~/Dropbox or ~/.dropbox.
+
+The synced folder is the daemon's default, ~/Dropbox. This does not choose
+another path.
+EOF
+}
+
+need_commands() {
+  local missing=()
+  local cmd
+  for cmd in "$@"; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if ((${#missing[@]} > 0)); then
+    die "missing required commands: ${missing[*]}"
+  fi
+}
+
+require_user_session() {
+  if [[ ${EUID} -eq 0 ]]; then
+    die "run this as the user who should sync, not as root"
+  fi
+  if [[ $(uname -m) != "aarch64" ]]; then
+    die "this machine is $(uname -m), not aarch64"
+  fi
+  if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
+    die "XDG_RUNTIME_DIR is unset; run this from a logged-in user session"
+  fi
+  systemctl --user show-environment >/dev/null 2>&1 || die "systemd user session is not available"
+}
+
+require_share() {
+  [[ -f $KEY_FILE && -f $PATCH_FILE && -f $UNIT_FILE ]] || die "repository files missing next to this script ($SHARE_DIR)"
+}
+
+distro_package_installed() {
+  command -v pacman >/dev/null 2>&1 && pacman -Q dropbox >/dev/null 2>&1
+}
+
+our_file() {
+  local path=$1
+  [[ -f $path ]] && grep -q "$MARKER" "$path"
+}
+
+assert_clean_install() {
+  local force=$1
+  if [[ $force == "yes" ]]; then
+    return
+  fi
+  if [[ -e $DIST_DIR ]]; then
+    die "$DIST_DIR already exists; rerun with --force to replace the daemon"
+  fi
+  if [[ -e $CLI_PATH ]] && ! our_file "$CLI_PATH"; then
+    die "$CLI_PATH exists and was not installed by $MARKER; move it aside or rerun with --force"
+  fi
+  if [[ -e $USER_UNIT ]] && ! our_file "$USER_UNIT"; then
+    die "$USER_UNIT exists and was not installed by $MARKER; rerun with --force to replace it"
+  fi
+  if distro_package_installed; then
+    die "the distro dropbox package is installed; remove it first (it is not this aarch64 build)"
+  fi
+}
+
+verify_tarball() {
+  local tarball=$1 signature=$2 gnupg_home=$3
+  GNUPGHOME=$gnupg_home gpg --batch --quiet --import "$KEY_FILE"
+  GNUPGHOME=$gnupg_home gpg --batch --quiet --trust-model always --verify "$signature" "$tarball"
+}
+
+install_daemon() {
+  local tarball=$1 work=$2
+  local extract=$work/extract
+  mkdir -p "$extract"
+  tar -xzf "$tarball" -C "$extract"
+  [[ -x $extract/.dropbox-dist/dropboxd ]] || die "tarball did not contain .dropbox-dist/dropboxd"
+  local daemon
+  daemon=$(echo "$extract"/.dropbox-dist/dropbox-lnx.aarch64-*/dropbox)
+  [[ -f $daemon ]] || die "tarball did not contain an aarch64 dropbox binary"
+  rm -rf "$DIST_DIR"
+  mv "$extract/.dropbox-dist" "$DIST_DIR"
+}
+
+prepare_controller() {
+  local work=$1
+  local cli=$work/dropbox.py
+  curl -fsSL "$CLI_URL" -o "$cli"
+  if ! patch --forward --batch -p1 -d "$work" <"$PATCH_FILE"; then
+    die "the Dropbox controller script changed and share/dropbox.py-aarch64.patch no longer applies"
+  fi
+  python3 -m py_compile "$cli"
+}
+
+place_controller() {
+  local work=$1
+  mkdir -p "$(dirname "$CLI_PATH")"
+  install -m 755 "$work/dropbox.py" "$CLI_PATH"
+}
+
+stop_our_daemon() {
+  if systemctl --user cat "$UNIT_NAME" >/dev/null 2>&1; then
+    systemctl --user stop "$UNIT_NAME" || true
+  fi
+  local pidfile=$HOME_DIR/.dropbox/dropbox.pid
+  if [[ -f $pidfile ]]; then
+    local pid
+    pid=$(tr -cd '0-9' <"$pidfile" || true)
+    if [[ -n $pid ]] && [[ -d /proc/$pid ]]; then
+      local cmdline
+      cmdline=$(tr '\0' ' ' </proc/"$pid"/cmdline || true)
+      if [[ $cmdline == *"$DIST_DIR"* ]]; then
+        kill "$pid" 2>/dev/null || true
+        local _
+        for _ in 1 2 3 4 5; do
+          [[ -d /proc/$pid ]] || break
+          sleep 1
+        done
+        if [[ -d /proc/$pid ]]; then
+          die "could not stop the running daemon (pid $pid)"
+        fi
+      fi
+    fi
+  fi
+}
+
+enable_service() {
+  mkdir -p "$USER_UNIT_DIR"
+  install -m 644 "$UNIT_FILE" "$USER_UNIT"
+  systemctl --user daemon-reload
+  systemctl --user enable --now "$UNIT_NAME"
+}
+
+print_link_or_status() {
+  local attempt out
+  for attempt in $(seq 1 30); do
+    out=$("$CLI_PATH" status 2>&1 || true)
+    if [[ $out == *"http"* || $out == *"Syncing"* || $out == *"Up to date"* || $out == *"Indexing"* || $out == *"Downloading"* || $out == *"Idle"* ]]; then
+      printf '%s\n' "$out"
+      return
+    fi
+    sleep 1
+  done
+  printf '%s\n' "$out"
+  printf '%s: daemon is up but not ready yet; run %s status\n' "$MARKER" "$MARKER"
+}
+
+cmd_install() {
+  local force=no
+  if [[ ${1:-} == "--force" ]]; then
+    force=yes
+    shift
+  fi
+  if [[ $# -ne 0 ]]; then
+    die "unknown argument: $1"
+  fi
+  need_commands curl gpg tar patch python3 systemctl install
+  require_user_session
+  require_share
+  assert_clean_install "$force"
+
+  local work
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  local gnupg_home=$work/gnupg
+  mkdir -m 700 "$gnupg_home"
+
+  printf '%s: downloading daemon\n' "$MARKER"
+  curl -fsSL "$DAEMON_URL" -o "$work/dropbox.tar.gz"
+  curl -fsSL "$SIGNATURE_URL" -o "$work/dropbox.tar.gz.asc"
+  printf '%s: verifying signature\n' "$MARKER"
+  verify_tarball "$work/dropbox.tar.gz" "$work/dropbox.tar.gz.asc" "$gnupg_home"
+
+  printf '%s: downloading controller\n' "$MARKER"
+  prepare_controller "$work"
+
+  if [[ $force == "yes" ]]; then
+    stop_our_daemon
+  fi
+  install_daemon "$work/dropbox.tar.gz" "$work"
+  place_controller "$work"
+  enable_service
+  printf '%s: installed %s\n' "$MARKER" "$DIST_DIR"
+  printf '%s: synced folder is ~/Dropbox (the daemon chooses this; it cannot be set here)\n' "$MARKER"
+  print_link_or_status
+}
+
+cmd_uninstall() {
+  if [[ $# -ne 0 ]]; then
+    die "uninstall takes no arguments"
+  fi
+  need_commands systemctl
+  require_user_session
+
+  if systemctl --user cat "$UNIT_NAME" >/dev/null 2>&1; then
+    if our_file "$USER_UNIT"; then
+      systemctl --user disable --now "$UNIT_NAME" || true
+    else
+      printf '%s: left %s in place (not installed by %s)\n' "$MARKER" "$USER_UNIT" "$MARKER" >&2
+    fi
+  fi
+  if our_file "$USER_UNIT"; then
+    rm -f "$USER_UNIT"
+    systemctl --user daemon-reload
+    systemctl --user reset-failed "$UNIT_NAME" 2>/dev/null || true
+  fi
+  if [[ -e $CLI_PATH ]]; then
+    if our_file "$CLI_PATH"; then
+      rm -f "$CLI_PATH"
+    else
+      printf '%s: left %s in place (not installed by %s)\n' "$MARKER" "$CLI_PATH" "$MARKER" >&2
+    fi
+  fi
+  if [[ -e $DIST_DIR ]]; then
+    rm -rf "$DIST_DIR"
+  fi
+  printf '%s: removed the service, controller, and daemon tree\n' "$MARKER"
+  printf '%s: left ~/Dropbox and ~/.dropbox untouched\n' "$MARKER"
+}
+
+cmd_status() {
+  if [[ $# -ne 0 ]]; then
+    die "status takes no arguments"
+  fi
+  require_user_session
+  local installed=no
+  if [[ -x $DIST_DIR/dropboxd || -f $USER_UNIT ]]; then
+    installed=yes
+  fi
+  if [[ $installed == "no" ]]; then
+    printf '%s: not installed\n' "$MARKER"
+    exit 1
+  fi
+  local active enabled
+  active=$(systemctl --user is-active "$UNIT_NAME" 2>/dev/null || true)
+  enabled=$(systemctl --user is-enabled "$UNIT_NAME" 2>/dev/null || true)
+  printf 'service: %s (%s)\n' "${active:-missing}" "${enabled:-missing}"
+  printf 'daemon: %s\n' "$DIST_DIR/dropboxd"
+  printf 'controller: %s\n' "$CLI_PATH"
+  if [[ $active == "active" && -x $CLI_PATH ]]; then
+    "$CLI_PATH" status || true
+  elif [[ $active == "failed" ]]; then
+    journalctl --user -u "$UNIT_NAME" -n 20 --no-pager || true
+    exit 1
+  fi
+}
+
+main() {
+  local cmd=${1:-}
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case $cmd in
+    install) cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    status) cmd_status "$@" ;;
+    help | -h | --help | "") usage ;;
+    *) die "unknown command: $cmd (try help)" ;;
+  esac
+}
+
+main "$@"

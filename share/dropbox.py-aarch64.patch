@@ -1,0 +1,20 @@
+--- a/dropbox.py
++++ b/dropbox.py
+@@ -134,13 +134,12 @@
+             console_print("Sorry, I didn't understand that. Please type yes or no.")
+ 
+ def plat():
++    # dropbox-linux-aarch64: request the unpublished lnx.aarch64 daemon.
+     if sys.platform.lower().startswith('linux'):
+         arch = platform.machine()
+-        if arch == 'x86_64':
+-            plat = arch
+-        else:
+-            FatalVisibleError("Platform not supported")
+-        return "lnx.%s" % plat
++        if arch in ('x86_64', 'aarch64'):
++            return "lnx.%s" % arch
++        FatalVisibleError("Platform not supported")
+     else:
+         FatalVisibleError("Platform not supported")
+ 

@@ -1,0 +1,15 @@
+# Installed by dropbox-linux-aarch64. Remove with: dropbox-linux-aarch64 uninstall
+[Unit]
+Description=Dropbox sync daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=%h/.dropbox-dist/dropboxd
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
